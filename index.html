@@ -3928,11 +3928,48 @@ function doExportPlanPdf() {
   showPrintPreview(html, 'Order of Service');
 }
 
+// iOS 27+ standalone PWAs silently ignore window.print() and
+// iframe.contentWindow.print() (no dialog, no exception). Share an
+// HTML file instead so the user can open it in Safari and print or
+// save a PDF from there.
+function isIOSStandalonePWA() {
+  var ios = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  if (!ios) return false;
+  return (window.navigator.standalone === true) ||
+    (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
+}
+
+function sharePrintHtml(html, title) {
+  var safe = String(title || 'Order of Worship').replace(/[^\w]+/g, '-').replace(/^-|-$/g, '') || 'Order-of-Worship';
+  var file = new File([html], safe + '.html', { type: 'text/html' });
+  if (navigator.share && navigator.canShare && navigator.canShare({ files: [file] })) {
+    navigator.share({ files: [file], title: title || 'Order of Worship' }).catch(function(e) {
+      if (e && e.name === 'AbortError') return;
+      downloadPrintHtml(file);
+    });
+    return;
+  }
+  downloadPrintHtml(file);
+}
+
+function downloadPrintHtml(file) {
+  var url = URL.createObjectURL(file);
+  var a = document.createElement('a');
+  a.href = url;
+  a.download = file.name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(function() { URL.revokeObjectURL(url); }, 2000);
+}
+
 // Shows a print-ready page inside the app with Print and Close buttons.
 // (Opening a new window traps the user when the app runs from the home screen,
 // because there is no browser back button or tab bar to return with.)
 function showPrintPreview(html, title) {
   closePrintPreview();
+  var iosStandalone = isIOSStandalonePWA();
   var overlay = document.createElement('div');
   overlay.id = 'printPreview';
   overlay.setAttribute('style',
@@ -3953,7 +3990,7 @@ function showPrintPreview(html, title) {
   var print = document.createElement('button');
   print.type = 'button';
   print.className = 'btn btn-copper';
-  print.textContent = '\uD83D\uDCC4 Print / Save PDF';
+  print.textContent = iosStandalone ? '\uD83D\uDCC4 Share to Print / Save' : '\uD83D\uDCC4 Print / Save PDF';
   print.setAttribute('style', 'padding:8px 14px;font-size:14px;border-radius:8px');
   bar.appendChild(close); bar.appendChild(label); bar.appendChild(print);
 
@@ -3969,6 +4006,9 @@ function showPrintPreview(html, title) {
 
   close.addEventListener('click', closePrintPreview);
   print.addEventListener('click', function() {
+    // print() is silently ignored in iOS standalone PWAs as of iOS 27;
+    // the catch below never runs because nothing is thrown.
+    if (iosStandalone) { sharePrintHtml(html, title); return; }
     try { frame.contentWindow.focus(); frame.contentWindow.print(); }
     catch (e) { window.print(); }
   });
