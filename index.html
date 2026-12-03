@@ -3875,8 +3875,15 @@ function renderBackupReminder() {
 
 function doExportPlanPdf() {
   var assignments = currentPlan ? currentPlan.assignments || {} : {};
+  var orderModel = {
+    churchName: appSettings.churchName || "",
+    churchLocation: appSettings.churchLocation || "",
+    dateLabel: formatDate(planDate),
+    fileDate: planDate || "",
+    items: []
+  };
   var html = '<!DOCTYPE html><html><head><meta charset="UTF-8">';
-  html += '<title>' + E(appSettings.churchName || 'Order of Worship') + ' - Order of Worship - ' + formatDate(planDate) + '</title>';
+  html += '<title>' + E(appSettings.churchName || 'Order of Worship') + ' - Order of Worship - ' + E(orderModel.dateLabel) + '</title>';
   html += '<style>';
   html += 'body{font-family:Georgia,serif;max-width:580px;margin:0 auto;padding:24px 28px;color:#1A1A2E;font-size:10px}';
   html += '.header-block{text-align:center;margin-bottom:10px}';
@@ -3898,11 +3905,12 @@ function doExportPlanPdf() {
   if (appSettings.churchLocation) html += '<div class="church-loc">' + E(appSettings.churchLocation) + '</div>';
   html += '</div>';
   html += '<h1>Order of Worship</h1>';
-  html += '<div class="date">' + formatDate(planDate) + '</div>';
+  html += '<div class="date">' + E(orderModel.dateLabel) + '</div>';
 
   serviceTemplate.forEach(function(item) {
     if (item.type === "text") {
       html += '<div class="text-el">' + E(item.label) + '</div>';
+      orderModel.items.push({ type: "text", label: item.label || "" });
     } else {
       var assigned = assignments[item.id] ? findSong(assignments[item.id]) : null;
       if (assigned) {
@@ -3914,24 +3922,33 @@ function doExportPlanPdf() {
         var dk = displayKeys(assigned);
         if (dk) subParts.push(dk);
         if (assigned.ccli) subParts.push('CCLI #' + assigned.ccli);
-        if (subParts.length) html += '<div class="song-sub">' + E(subParts.join('  \u00B7  ')) + '</div>';
+        var subLine = subParts.join('  \u00B7  ');
+        if (subParts.length) html += '<div class="song-sub">' + E(subLine) + '</div>';
         if (assigned.songOrder) html += '<div class="song-order">' + E(assigned.songOrder) + '</div>';
         html += '</div></div>';
+        orderModel.items.push({
+          type: "song",
+          number: assigned.hymnNumber ? "#" + assigned.hymnNumber : "",
+          title: assigned.title || "",
+          sub: subLine,
+          order: assigned.songOrder || ""
+        });
       } else {
         html += '<div class="not-assigned">' + E(item.label) + ' \u2014 (not assigned)</div>';
+        orderModel.items.push({ type: "empty", label: item.label || "Song" });
       }
     }
   });
 
   html += '</body></html>';
 
-  showPrintPreview(html, 'Order of Service');
+  showPrintPreview(html, 'Order of Service', { orderPdf: orderModel });
 }
 
 // iOS 27+ standalone PWAs silently ignore window.print() and
-// iframe.contentWindow.print() (no dialog, no exception). Share an
-// HTML file instead so the user can open it in Safari and print or
-// save a PDF from there.
+// iframe.contentWindow.print() (no dialog, no exception). The Order of
+// Worship shares a real PDF. Other previews (the yearly song report)
+// still share an HTML file the user can open in Safari and print from.
 function isIOSStandalonePWA() {
   var ios = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
     (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
@@ -3954,6 +3971,10 @@ function sharePrintHtml(html, title) {
 }
 
 function downloadPrintHtml(file) {
+  downloadSharedFile(file);
+}
+
+function downloadSharedFile(file) {
   var url = URL.createObjectURL(file);
   var a = document.createElement('a');
   a.href = url;
@@ -3964,12 +3985,226 @@ function downloadPrintHtml(file) {
   setTimeout(function() { URL.revokeObjectURL(url); }, 2000);
 }
 
+// jsPDF 4.2.1, vendored at vendor/jspdf.umd.min.js. Loaded only when the
+// iOS standalone Order of Worship preview needs to build a PDF.
+var jspdfPromise = null;
+function loadJsPdf() {
+  if (window.jspdf && window.jspdf.jsPDF) return Promise.resolve(window.jspdf.jsPDF);
+  if (jspdfPromise) return jspdfPromise;
+  jspdfPromise = new Promise(function(resolve, reject) {
+    var s = document.createElement('script');
+    s.src = 'vendor/jspdf.umd.min.js';
+    s.async = true;
+    s.onload = function() {
+      if (window.jspdf && window.jspdf.jsPDF) resolve(window.jspdf.jsPDF);
+      else { jspdfPromise = null; reject(new Error('jsPDF missing')); }
+    };
+    s.onerror = function() { jspdfPromise = null; reject(new Error('jsPDF failed to load')); };
+    document.head.appendChild(s);
+  });
+  return jspdfPromise;
+}
+
+// Times (WinAnsi) cannot encode emoji and most symbols. Drop those so a
+// title cannot turn into mojibake. Punctuation the built-in font does
+// encode (dashes, quotes, middle dot, Latin-1) is kept.
+function pdfSafe(s) {
+  return String(s == null ? "" : s).replace(/[^\n\r\t\u0020-\u007E\u00A0-\u00FF\u2013\u2014\u2018-\u201E\u2022\u2026\u20AC]/g, "");
+}
+
+function orderPdfFileName(model) {
+  var date = String(model && model.fileDate || "").replace(/[^\d-]/g, "");
+  return "Order-of-Worship" + (date ? "-" + date : "") + ".pdf";
+}
+
+// Draws the same plan the bulletin HTML was built from. US Letter, built-in
+// Times, real (selectable) text. Returns the jsPDF document.
+function buildOrderOfWorshipPdf(JsPDF, model) {
+  var doc = new JsPDF({ unit: "pt", format: "letter" });
+  var pageW = doc.internal.pageSize.getWidth();
+  var pageH = doc.internal.pageSize.getHeight();
+  var marginX = 54;
+  var marginTop = 54;
+  var marginBottom = 50;
+  var contentW = pageW - marginX * 2;
+  var y = marginTop;
+  var NAVY = [59, 89, 152];
+  var INK = [26, 26, 46];
+  var MUTED = [74, 74, 106];
+  var GOLD = [184, 134, 11];
+  var HAIR = [218, 216, 210];
+  var FAINT = [122, 122, 150];
+
+  function setType(style, size, color) {
+    doc.setFont("times", style);
+    doc.setFontSize(size);
+    if (color) doc.setTextColor(color[0], color[1], color[2]);
+  }
+  function newPage() { doc.addPage(); y = marginTop; }
+  function ensure(h) { if (y + h > pageH - marginBottom) newPage(); }
+  function contentH() { return pageH - marginTop - marginBottom; }
+
+  function wrap(text, size, style, width, charSpace) {
+    text = pdfSafe(text);
+    if (!text) return { lines: [], h: 0, size: size, style: style };
+    doc.setFont("times", style);
+    doc.setFontSize(size);
+    doc.setCharSpace(charSpace || 0);
+    var lines = doc.splitTextToSize(text, width);
+    var h = lines.length * doc.getLineHeight();
+    doc.setCharSpace(0);
+    return { lines: lines, h: h, size: size, style: style };
+  }
+  function paint(block, x, color, charSpace, align) {
+    if (!block.lines.length) return;
+    setType(block.style, block.size, color);
+    doc.setCharSpace(charSpace || 0);
+    var opts = { baseline: "top" };
+    if (align) opts.align = align;
+    doc.text(block.lines, x, y, opts);
+    doc.setCharSpace(0);
+    y += block.h;
+  }
+
+  setType("bold", 16, [0, 0, 0]);
+  var numCol = 0;
+  (model.items || []).forEach(function(it) {
+    if (it.type === "song" && it.number) numCol = Math.max(numCol, doc.getTextWidth(pdfSafe(it.number)));
+  });
+  if (numCol) numCol += 12;
+  var textW = Math.max(80, contentW - numCol);
+
+  function songMetrics(it) {
+    var title = wrap(it.title || "", 13, "bold", textW, 0);
+    var sub = wrap(it.sub || "", 9, "normal", textW, 0);
+    var order = wrap(it.order || "", 9, "italic", textW, 0);
+    setType("bold", 16);
+    var numH = it.number ? doc.getLineHeight() : 0;
+    var titleShift = it.number ? 2.5 : 0;
+    var headH = Math.max(numH, titleShift + title.h);
+    var h = headH;
+    if (sub.lines.length) h += 1 + sub.h;
+    if (order.lines.length) h += 1 + order.h;
+    h += 7;
+    h += 11;
+    return { title: title, sub: sub, order: order, titleShift: titleShift, headH: headH, h: h };
+  }
+  function sectionMetrics(it) {
+    var label = wrap(String(it.label || "").toUpperCase(), 10, "bold", contentW, 0.45);
+    return { label: label, before: 8, after: 4, h: 8 + label.h + 4 };
+  }
+  function emptyMetrics(it) {
+    var line = wrap((it.label || "Song") + " \u2014 (not assigned)", 10, "italic", contentW, 0);
+    return { line: line, h: line.h + 8 };
+  }
+
+  function drawSong(it, m) {
+    if (m.h <= contentH() && y + m.h > pageH - marginBottom) newPage();
+    var top = y;
+    if (it.number) {
+      setType("bold", 16, [0, 0, 0]);
+      doc.text(pdfSafe(it.number), marginX, top, { baseline: "top" });
+    }
+    y = top + m.titleShift;
+    paint(m.title, marginX + numCol, INK, 0, null);
+    y = top + m.headH;
+    if (m.sub.lines.length) { y += 1; paint(m.sub, marginX + numCol, MUTED, 0, null); }
+    if (m.order.lines.length) { y += 1; paint(m.order, marginX + numCol, NAVY, 0, null); }
+    y += 7;
+    doc.setDrawColor(HAIR[0], HAIR[1], HAIR[2]);
+    doc.setLineWidth(0.6);
+    doc.line(marginX, y, pageW - marginX, y);
+    y += 11;
+  }
+  function drawSection(it, m) {
+    y += m.before;
+    paint(m.label, marginX, NAVY, 0.45, null);
+    y += m.after;
+  }
+  function drawEmpty(it, m) {
+    if (y + m.h > pageH - marginBottom) newPage();
+    paint(m.line, marginX, FAINT, 0, null);
+    y += 8;
+  }
+
+  if (model.churchName) {
+    var name = wrap(model.churchName, 18, "bold", contentW, 0.35);
+    paint(name, pageW / 2, NAVY, 0.35, "center");
+    y += 1;
+  }
+  if (model.churchLocation) {
+    var loc = wrap(model.churchLocation, 11, "normal", contentW, 0.3);
+    paint(loc, pageW / 2, MUTED, 0.3, "center");
+  }
+  y += 8;
+  var heading = wrap("Order of Worship", 15, "bold", contentW, 0);
+  paint(heading, pageW / 2, INK, 0, "center");
+  y += 3;
+  if (model.dateLabel) {
+    var date = wrap(model.dateLabel, 12, "normal", contentW, 0);
+    paint(date, pageW / 2, MUTED, 0, "center");
+  }
+  y += 7;
+  doc.setDrawColor(GOLD[0], GOLD[1], GOLD[2]);
+  doc.setLineWidth(1.6);
+  doc.line(marginX, y, pageW - marginX, y);
+  y += 6;
+
+  var items = model.items || [];
+  for (var i = 0; i < items.length; i++) {
+    var it = items[i];
+    var next = items[i + 1];
+    if (it.type === "text") {
+      var sm = sectionMetrics(it);
+      var keep = sm.h;
+      if (next && next.type === "song") keep += Math.min(songMetrics(next).h, Math.max(0, contentH() - sm.h));
+      else if (next && next.type === "empty") keep += Math.min(emptyMetrics(next).h, Math.max(0, contentH() - sm.h));
+      if (keep > contentH()) keep = sm.h;
+      ensure(keep);
+      drawSection(it, sm);
+    } else if (it.type === "song") {
+      drawSong(it, songMetrics(it));
+    } else {
+      drawEmpty(it, emptyMetrics(it));
+    }
+  }
+
+  var pages = doc.getNumberOfPages();
+  if (pages > 1) {
+    for (var p = 1; p <= pages; p++) {
+      doc.setPage(p);
+      setType("normal", 9, MUTED);
+      doc.text(String(p), pageW / 2, pageH - 28, { align: "center" });
+    }
+  }
+  return doc;
+}
+
+function deliverOrderPdf(model) {
+  var doc = buildOrderOfWorshipPdf(window.jspdf.jsPDF, model);
+  var blob = doc.output("blob");
+  var shareTitle = "Order of Worship";
+  if (model.dateLabel) shareTitle += " \u2014 " + model.dateLabel;
+  var file = new File([blob], orderPdfFileName(model), { type: "application/pdf" });
+  if (navigator.share && navigator.canShare && navigator.canShare({ files: [file] })) {
+    navigator.share({ files: [file], title: shareTitle }).catch(function(e) {
+      if (e && e.name === "AbortError") return;
+      downloadSharedFile(file);
+    });
+    return;
+  }
+  downloadSharedFile(file);
+}
+
 // Shows a print-ready page inside the app with Print and Close buttons.
 // (Opening a new window traps the user when the app runs from the home screen,
 // because there is no browser back button or tab bar to return with.)
-function showPrintPreview(html, title) {
+function showPrintPreview(html, title, opts) {
+  opts = opts || {};
   closePrintPreview();
   var iosStandalone = isIOSStandalonePWA();
+  var orderModel = opts.orderPdf || null;
+  var shareRealPdf = !!(orderModel && iosStandalone);
   var overlay = document.createElement('div');
   overlay.id = 'printPreview';
   overlay.setAttribute('style',
@@ -3990,8 +4225,9 @@ function showPrintPreview(html, title) {
   var print = document.createElement('button');
   print.type = 'button';
   print.className = 'btn btn-copper';
-  print.textContent = iosStandalone ? '\uD83D\uDCC4 Share to Print / Save' : '\uD83D\uDCC4 Print / Save PDF';
+  print.textContent = shareRealPdf ? 'Preparing\u2026' : (iosStandalone ? '\uD83D\uDCC4 Share to Print / Save' : '\uD83D\uDCC4 Print / Save PDF');
   print.setAttribute('style', 'padding:8px 14px;font-size:14px;border-radius:8px');
+  if (shareRealPdf) print.disabled = true;
   bar.appendChild(close); bar.appendChild(label); bar.appendChild(print);
 
   var frame = document.createElement('iframe');
@@ -4005,9 +4241,42 @@ function showPrintPreview(html, title) {
   document.body.style.overflow = 'hidden';
 
   close.addEventListener('click', closePrintPreview);
+  if (shareRealPdf) {
+    // Fetch the library while the preview is open so Share PDF can call
+    // navigator.share inside the tap (iOS drops the gesture after an await).
+    loadJsPdf().then(function() {
+      if (!print.isConnected) return;
+      print.disabled = false;
+      print.textContent = 'Share PDF';
+    }).catch(function() {
+      if (!print.isConnected) return;
+      print.disabled = false;
+      print.textContent = 'Share PDF';
+    });
+  }
   print.addEventListener('click', function() {
     // print() is silently ignored in iOS standalone PWAs as of iOS 27;
     // the catch below never runs because nothing is thrown.
+    if (shareRealPdf) {
+      if (!(window.jspdf && window.jspdf.jsPDF)) {
+        print.disabled = true;
+        print.textContent = 'Preparing\u2026';
+        loadJsPdf().then(function() {
+          if (!print.isConnected) return;
+          print.disabled = false;
+          print.textContent = 'Share PDF';
+        }).catch(function() {
+          if (!print.isConnected) return;
+          print.disabled = false;
+          print.textContent = 'Share PDF';
+          alert('Couldn\'t create the PDF. Open the app online once so it can save the PDF tool, then try again.');
+        });
+        return;
+      }
+      try { deliverOrderPdf(orderModel); }
+      catch (err) { alert('Couldn\'t create the PDF.'); }
+      return;
+    }
     if (iosStandalone) { sharePrintHtml(html, title); return; }
     try { frame.contentWindow.focus(); frame.contentWindow.print(); }
     catch (e) { window.print(); }

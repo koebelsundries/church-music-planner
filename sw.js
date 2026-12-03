@@ -1,18 +1,13 @@
 // Updates: pushing a new index.html to GitHub is enough; the app loads it
-// automatically. Only change CACHE_NAME below when you replace a font, icon,
-// or the manifest.
-const CACHE_NAME = 'sing-hymnal-v10';
+// automatically. Bump CACHE_NAME when you replace another precached file
+// (the PDF library, an icon, or the manifest). Every URL below has to exist
+// in the repo — cache.addAll aborts the install if any request 404s.
+const CACHE_NAME = 'sing-hymnal-v11';
 const ASSETS = [
   './',
   './index.html',
   './manifest.json',
-  './fonts/bauhaus-bold.otf',
-  './fonts/bauhaus-medium.otf',
-  './fonts/bauhaus-demi.otf',
-  './fonts/canvasans-regular.otf',
-  './fonts/canvasans-medium.otf',
-  './fonts/canvasans-bold.otf',
-  './icons/fbc-logo-sm.png'
+  './vendor/jspdf.umd.min.js'
 ];
 
 self.addEventListener('install', e => {
