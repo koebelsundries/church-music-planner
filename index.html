@@ -219,6 +219,9 @@ body{font-family:'DM Sans',sans-serif;background:var(--bg);color:var(--text);
 .plan-date-input{position:absolute;inset:0;width:100%;height:100%;margin:0;padding:0;border:0;opacity:0;cursor:pointer;font-size:16px;box-sizing:border-box;background:transparent}
 .plan-date-input::-webkit-calendar-picker-indicator{position:absolute;inset:0;width:100%;height:100%;margin:0;padding:0;cursor:pointer}
 .plan-date-back{display:flex;justify-content:center;margin:-4px 0 12px}
+.plan-order-note{font-size:12px;line-height:1.4;color:var(--text2);background:var(--bg3);border:1px solid var(--border2);border-radius:8px;padding:8px 10px;margin-bottom:10px}
+.plan-order-note strong{color:var(--text);font-weight:600}
+.plan-order-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
 .tpl-item{display:flex;align-items:center;gap:8px;padding:8px 10px;background:var(--bg3);border-radius:8px;margin-bottom:4px}
 .tpl-item .tpl-icon{font-size:14px;min-width:20px;text-align:center}
 .tpl-item input{flex:1;border:1px solid var(--border2);border-radius:6px;padding:5px 8px;font-size:16px;background:var(--input-bg);color:var(--text)}
@@ -2357,19 +2360,25 @@ const DEFAULT_TEMPLATE = [
 ];
 
 async function loadServiceTemplate() {
+  var items;
   try {
     var db = await openDB();
-    return new Promise(function(resolve, reject) {
+    items = await new Promise(function(resolve, reject) {
       var tx = db.transaction(TEMPLATE_STORE, "readonly");
       var store = tx.objectStore(TEMPLATE_STORE);
       var req = store.get("default");
       req.onsuccess = function() {
-        if (req.result && req.result.items) resolve(req.result.items);
+        if (req.result && Array.isArray(req.result.items)) resolve(req.result.items);
         else resolve(DEFAULT_TEMPLATE.map(function(t){return Object.assign({},t);}));
       };
       req.onerror = function() { reject(req.error); };
     });
-  } catch(e) { return DEFAULT_TEMPLATE.map(function(t){return Object.assign({},t);}); }
+  } catch(e) {
+    items = DEFAULT_TEMPLATE.map(function(t){return Object.assign({},t);});
+  }
+  // Ids stay stable so song assignments still match after a week gets its own order.
+  if (ensureItemIds(items)) await saveServiceTemplate(items);
+  return items;
 }
 
 async function saveServiceTemplate(items) {
@@ -2427,6 +2436,16 @@ async function loadServicePlan(date) {
       req.onerror = function() { reject(req.error); };
     });
   } catch(e) { return null; }
+}
+
+// Plans saved before per-date orders have no items array. Those keep using
+// the default template. An items array, even an empty one, is that date's order.
+async function loadPlanForDate(date) {
+  var plan = await loadServicePlan(date);
+  if (plan && Array.isArray(plan.items) && ensureItemIds(plan.items)) {
+    await saveServicePlan(plan);
+  }
+  return plan;
 }
 
 async function saveServicePlan(plan) {
@@ -2599,6 +2618,11 @@ let planDate = "";
 let planSearchSlot = null;
 let planSearchQuery = "";
 let editingTemplate = false;
+let editingDefaultTemplate = false;
+let dateOrderDraft = null;
+let dateOrderDirty = false;
+let dateOrderEpoch = 0;
+let orderWriteChain = Promise.resolve();
 let planPreviewOpen = false;
 let planCopied = false;
 let reportYear = new Date().getFullYear();
@@ -2632,7 +2656,7 @@ document.addEventListener("click", function(e) {
       tab = arg;
       if (arg === "plan" && !currentPlan) {
         planDate = planDate || getNextSunday();
-        loadServicePlan(planDate).then(function(p) { currentPlan = p; render(); });
+        loadPlanForDate(planDate).then(function(p) { currentPlan = p; render(); });
       }
       render();
       window.scrollTo(0,0);
@@ -2732,12 +2756,19 @@ document.addEventListener("click", function(e) {
     case "assignPlanSong": doAssignPlanSong(key, arg); break;
     case "clearPlanSlot": doClearPlanSlot(key); break;
     case "toggleTemplateEdit": doToggleTemplateEdit(); break;
+    case "toggleDefaultTemplateEdit": doToggleDefaultTemplateEdit(); break;
     case "toggleTemplateType": doToggleTemplateType(parseInt(key)); break;
     case "moveTemplateItem": doMoveTemplateItem(parseInt(key), arg); break;
     case "removeTemplateItem": doRemoveTemplateItem(parseInt(key)); break;
     case "addTemplateItem": doAddTemplateItem(arg); break;
     case "resetTemplate":
-      if (confirm("Reset template to default? Current template will be lost.")) doResetTemplate();
+      if (confirm("Reset the default order to the original built-in order? The current default will be lost. Weeks that already have their own order will not change.")) doResetTemplate();
+      break;
+    case "resetDateOrder":
+      if (confirm("Remove this date's custom order and use the default order instead?")) doResetDateOrder();
+      break;
+    case "saveOrderAsDefault":
+      if (confirm("Save this date's order as the default for every week that does not already have its own order?")) doSaveOrderAsDefault();
       break;
     case "toggleTheme": toggleTheme(); break;
     case "openPlanPreview": planPreviewOpen = true; render(); break;
@@ -2790,8 +2821,16 @@ document.addEventListener("input", function(e) {
     setTimeout(function(){ var el = document.getElementById("planSearchInput"); if(el){ el.focus(); el.selectionStart = el.selectionEnd = el.value.length; } }, 10);
   }
   if (e.target.id && e.target.id.startsWith("tpl-input-")) {
-    var idx = parseInt(e.target.id.replace("tpl-input-", ""));
-    if (serviceTemplate[idx]) { serviceTemplate[idx].label = e.target.value; }
+    var idx = parseInt(e.target.id.replace("tpl-input-", ""), 10);
+    var list = editorItems();
+    if (list && list[idx]) {
+      list[idx].label = e.target.value;
+      // A rename on the Plan tab belongs to this date, not the default order.
+      if (editingTemplate) {
+        dateOrderDirty = true;
+        commitDateOrder();
+      }
+    }
   }
 });
 
@@ -3516,14 +3555,110 @@ function parseCSVLine(line) {
 // ============================================================
 // PLAN ACTIONS
 // ============================================================
+
+// Copy id, type, and label. Ids are kept so assignments (keyed by slot id) survive.
+function cloneOrderItems(items) {
+  return (items || []).map(function(t) {
+    return {
+      id: t && t.id ? String(t.id) : ("t" + generateId()),
+      type: t && t.type === "song" ? "song" : "text",
+      label: t && t.label != null ? String(t.label) : ""
+    };
+  });
+}
+
+function ensureItemIds(items) {
+  var changed = false;
+  (items || []).forEach(function(t) {
+    if (t && !t.id) {
+      t.id = "t" + generateId();
+      changed = true;
+    }
+  });
+  return changed;
+}
+
+function hasDateOrder(plan) {
+  return !!(plan && Array.isArray(plan.items));
+}
+
+// The order shown for the open date: its own items, or the default template.
+function effectivePlanItems() {
+  if (hasDateOrder(currentPlan)) return currentPlan.items;
+  return serviceTemplate;
+}
+
+function editorItems() {
+  if (editingDefaultTemplate) return serviceTemplate;
+  if (dateOrderDraft) return dateOrderDraft;
+  return serviceTemplate;
+}
+
+function enqueueOrderWrite(fn) {
+  var next = orderWriteChain.then(fn, fn);
+  orderWriteChain = next.then(function() {}, function() {});
+  return next;
+}
+
+function planRecord(items) {
+  var base = currentPlan ? Object.assign({}, currentPlan) : { date: planDate, assignments: {} };
+  base.date = planDate;
+  base.assignments = Object.assign({}, (currentPlan && currentPlan.assignments) || {});
+  if (items) base.items = items;
+  else delete base.items;
+  return base;
+}
+
+// Snapshots this date's draft onto its service plan. Does not touch the default template.
+function commitDateOrder() {
+  if (!editingTemplate || !dateOrderDraft || !dateOrderDirty) return orderWriteChain;
+  var epoch = dateOrderEpoch;
+  var date = planDate;
+  var record = planRecord(cloneOrderItems(dateOrderDraft));
+  dateOrderDirty = false;
+  return enqueueOrderWrite(function() {
+    return saveServicePlan(record).then(function() {
+      if (epoch !== dateOrderEpoch || planDate !== date) return;
+      currentPlan = record;
+    });
+  });
+}
+
+async function startDateOrderEdit() {
+  if (ensureItemIds(serviceTemplate)) await saveServiceTemplate(serviceTemplate);
+  var source = serviceTemplate;
+  if (hasDateOrder(currentPlan)) {
+    if (ensureItemIds(currentPlan.items)) await saveServicePlan(currentPlan);
+    source = currentPlan.items;
+  }
+  dateOrderDraft = cloneOrderItems(source);
+  dateOrderDirty = false;
+  editingTemplate = true;
+  editingDefaultTemplate = false;
+}
+
+async function persistEditorChange() {
+  if (editingDefaultTemplate) {
+    await saveServiceTemplate(serviceTemplate);
+    return;
+  }
+  dateOrderDirty = true;
+  await commitDateOrder();
+}
+
 async function doSetPlanDate(dateStr) {
   if (!isIsoDate(dateStr)) return;
-  // Save any pending template edits, same as moving with the arrows
-  if (editingTemplate) await saveServiceTemplate(serviceTemplate);
+  if (editingTemplate) await commitDateOrder();
+  if (editingDefaultTemplate) await saveServiceTemplate(serviceTemplate);
   planDate = dateStr;
   planSearchSlot = null;
   planSearchQuery = "";
-  currentPlan = await loadServicePlan(planDate);
+  currentPlan = await loadPlanForDate(planDate);
+  if (editingTemplate) {
+    var source = hasDateOrder(currentPlan) ? currentPlan.items : serviceTemplate;
+    dateOrderDraft = cloneOrderItems(source);
+    dateOrderDirty = false;
+  }
   render();
 }
 
@@ -3561,46 +3696,114 @@ async function doClearPlanSlot(slotId) {
 
 async function doToggleTemplateEdit() {
   if (editingTemplate) {
-    // Save on close
-    await saveServiceTemplate(serviceTemplate);
+    await commitDateOrder();
+    editingTemplate = false;
+    dateOrderDraft = null;
+    dateOrderDirty = false;
     showSaveIndicator();
+    render();
+    return;
   }
-  editingTemplate = !editingTemplate;
+  if (editingDefaultTemplate) {
+    await saveServiceTemplate(serviceTemplate);
+    editingDefaultTemplate = false;
+  }
+  await startDateOrderEdit();
+  render();
+}
+
+async function doToggleDefaultTemplateEdit() {
+  if (editingDefaultTemplate) {
+    await saveServiceTemplate(serviceTemplate);
+    editingDefaultTemplate = false;
+    showSaveIndicator();
+    render();
+    return;
+  }
+  if (editingTemplate) {
+    await commitDateOrder();
+    editingTemplate = false;
+    dateOrderDraft = null;
+    dateOrderDirty = false;
+  }
+  if (ensureItemIds(serviceTemplate)) await saveServiceTemplate(serviceTemplate);
+  editingDefaultTemplate = true;
   render();
 }
 
 async function doToggleTemplateType(idx) {
-  if (serviceTemplate[idx]) {
-    serviceTemplate[idx].type = serviceTemplate[idx].type === "song" ? "text" : "song";
-    render();
-  }
+  var list = editorItems();
+  if (!list[idx]) return;
+  list[idx].type = list[idx].type === "song" ? "text" : "song";
+  await persistEditorChange();
+  render();
 }
 
 async function doMoveTemplateItem(idx, direction) {
+  var list = editorItems();
   var newIdx = direction === "up" ? idx - 1 : idx + 1;
-  if (newIdx < 0 || newIdx >= serviceTemplate.length) return;
-  var temp = serviceTemplate[idx];
-  serviceTemplate[idx] = serviceTemplate[newIdx];
-  serviceTemplate[newIdx] = temp;
+  if (newIdx < 0 || newIdx >= list.length) return;
+  var temp = list[idx];
+  list[idx] = list[newIdx];
+  list[newIdx] = temp;
+  await persistEditorChange();
   render();
 }
 
 async function doRemoveTemplateItem(idx) {
-  serviceTemplate.splice(idx, 1);
+  var list = editorItems();
+  if (idx < 0 || idx >= list.length) return;
+  list.splice(idx, 1);
+  await persistEditorChange();
   render();
 }
 
 async function doAddTemplateItem(type) {
-  serviceTemplate.push({
+  var list = editorItems();
+  var kind = type === "song" ? "song" : "text";
+  var songCount = list.filter(function(t){ return t.type === "song"; }).length;
+  list.push({
     id: "t" + generateId(),
-    type: type,
-    label: type === "song" ? "Song " + (serviceTemplate.filter(function(t){return t.type==="song";}).length + 1) : "New Element"
+    type: kind,
+    label: kind === "song" ? "Song " + (songCount + 1) : "New Element"
   });
+  await persistEditorChange();
   render();
 }
 
+// Built-in order. Only the default template uses this; a date's own order is left alone.
 async function doResetTemplate() {
-  serviceTemplate = DEFAULT_TEMPLATE.map(function(t){return Object.assign({},t);});
+  if (!editingDefaultTemplate) return;
+  serviceTemplate = DEFAULT_TEMPLATE.map(function(t){ return Object.assign({}, t); });
+  await saveServiceTemplate(serviceTemplate);
+  showSaveIndicator();
+  render();
+}
+
+async function doResetDateOrder() {
+  var epoch = ++dateOrderEpoch;
+  var date = planDate;
+  dateOrderDirty = false;
+  var record = planRecord(null);
+  currentPlan = record;
+  if (editingTemplate) dateOrderDraft = cloneOrderItems(serviceTemplate);
+  await enqueueOrderWrite(function() {
+    return saveServicePlan(record).then(function() {
+      if (epoch !== dateOrderEpoch || planDate !== date) return;
+      currentPlan = record;
+    });
+  });
+  showSaveIndicator();
+  render();
+}
+
+async function doSaveOrderAsDefault() {
+  if (editingTemplate) await commitDateOrder();
+  var source = null;
+  if (editingTemplate && dateOrderDraft) source = dateOrderDraft;
+  else if (hasDateOrder(currentPlan)) source = currentPlan.items;
+  if (!source) return;
+  serviceTemplate = cloneOrderItems(source);
   await saveServiceTemplate(serviceTemplate);
   showSaveIndicator();
   render();
@@ -3950,7 +4153,7 @@ function doExportPlanPdf() {
   html += '<h1>Order of Worship</h1>';
   html += '<div class="date">' + E(orderModel.dateLabel) + '</div>';
 
-  serviceTemplate.forEach(function(item) {
+  effectivePlanItems().forEach(function(item) {
     if (item.type === "text") {
       html += '<div class="text-el">' + E(item.label) + '</div>';
       orderModel.items.push({ type: "text", label: item.label || "" });
@@ -4363,17 +4566,43 @@ function renderPlanTab() {
   // Quick-picks: songs logged for this date
   var loggedSongs = songs.filter(function(s) { return s.usageDates.includes(planDate); });
 
-  // Template editing toggle
-  h += '<div style="display:flex;gap:8px;margin-bottom:10px">';
-  h += '<button class="btn ' + (editingTemplate?'btn-copper':'btn-ghost') + '" style="flex:1;padding:8px 14px;font-size:12px;border-radius:8px" data-action="toggleTemplateEdit">' + (editingTemplate?'\u2705 Done Editing':'\u2699\uFE0F Edit Template') + '</button>';
-  if (!editingTemplate) {
-    h += '<button class="btn btn-ghost" style="padding:8px 14px;font-size:12px;border-radius:8px" data-action="openPlanPreview">\uD83D\uDC41 Preview</button>';
-    h += '<button class="btn btn-ghost" style="padding:8px 14px;font-size:12px;border-radius:8px" data-action="copyPlanText">' + (planCopied?'\u2705 Copied':'Copy') + '</button>';
-    h += '<button class="btn btn-ghost" style="padding:8px 14px;font-size:12px;border-radius:8px" data-action="exportPlanPdf">\uD83D\uDCC4 PDF</button>';
+  // Edit this date's order. The default template is a separate action below.
+  h += '<div style="display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap">';
+  if (editingDefaultTemplate) {
+    h += '<button class="btn btn-copper" style="flex:1;padding:8px 14px;font-size:12px;border-radius:8px" data-action="toggleDefaultTemplateEdit">\u2705 Done editing default</button>';
+  } else {
+    h += '<button class="btn ' + (editingTemplate?'btn-copper':'btn-ghost') + '" style="flex:1;padding:8px 14px;font-size:12px;border-radius:8px" data-action="toggleTemplateEdit">' + (editingTemplate?'\u2705 Done':'\u2699\uFE0F Edit order') + '</button>';
+    if (!editingTemplate) {
+      h += '<button class="btn btn-ghost" style="padding:8px 14px;font-size:12px;border-radius:8px" data-action="openPlanPreview">\uD83D\uDC41 Preview</button>';
+      h += '<button class="btn btn-ghost" style="padding:8px 14px;font-size:12px;border-radius:8px" data-action="copyPlanText">' + (planCopied?'\u2705 Copied':'Copy') + '</button>';
+      h += '<button class="btn btn-ghost" style="padding:8px 14px;font-size:12px;border-radius:8px" data-action="exportPlanPdf">\uD83D\uDCC4 PDF</button>';
+    }
   }
   h += '</div>';
 
-  if (editingTemplate) {
+  if (editingDefaultTemplate) {
+    h += '<div class="plan-order-note"><strong>Editing the default order.</strong> This is used for every week that does not have its own order.';
+    if (hasDateOrder(currentPlan)) h += ' This date has its own order, so it will not change.';
+    h += '</div>';
+  } else if (hasDateOrder(currentPlan)) {
+    h += '<div class="plan-order-note">';
+    h += '<strong>Custom order for this date.</strong>';
+    if (editingTemplate) h += ' Changes here apply only to this date.';
+    h += '<div class="plan-order-actions">';
+    h += '<button class="btn btn-ghost" style="padding:6px 10px;font-size:12px;border-radius:8px" data-action="resetDateOrder">Reset to default</button>';
+    h += '<button class="btn btn-ghost" style="padding:6px 10px;font-size:12px;border-radius:8px" data-action="saveOrderAsDefault">Save as default for all weeks</button>';
+    h += '</div></div>';
+  } else if (editingTemplate) {
+    h += '<div class="plan-order-note">Changes here apply only to this date.</div>';
+  }
+
+  if (!editingTemplate && !editingDefaultTemplate) {
+    h += '<div style="margin:-2px 0 10px">';
+    h += '<button class="btn btn-ghost" style="padding:6px 10px;font-size:12px;border-radius:8px" data-action="toggleDefaultTemplateEdit">Edit default template</button>';
+    h += '</div>';
+  }
+
+  if (editingTemplate || editingDefaultTemplate) {
     h += renderTemplateEditor();
   } else {
     h += renderPlanItems(loggedSongs);
@@ -4387,7 +4616,7 @@ function renderPlanItems(loggedSongs) {
   var h = '';
   var assignments = currentPlan ? currentPlan.assignments || {} : {};
 
-  serviceTemplate.forEach(function(item, idx) {
+  effectivePlanItems().forEach(function(item, idx) {
     var assigned = assignments[item.id] ? findSong(assignments[item.id]) : null;
     var isSearching = planSearchSlot === item.id;
 
@@ -4415,22 +4644,22 @@ function renderPlanItems(loggedSongs) {
       h += '</div>';
       h += '<div style="display:flex;gap:4px">';
       if (assigned) {
-        h += '<button class="btn btn-ghost" style="padding:4px 8px;font-size:11px" data-action="clearPlanSlot" data-key="' + item.id + '">\u2715</button>';
+        h += '<button class="btn btn-ghost" style="padding:4px 8px;font-size:11px" data-action="clearPlanSlot" data-key="' + attrEscape(item.id) + '">\u2715</button>';
       }
-      h += '<button class="btn ' + (isSearching?'btn-copper':'btn-ghost') + '" style="padding:4px 10px;font-size:11px" data-action="togglePlanSearch" data-key="' + item.id + '">' + (isSearching?'Close':assigned?'Change':'\uD83D\uDD0D Pick') + '</button>';
+      h += '<button class="btn ' + (isSearching?'btn-copper':'btn-ghost') + '" style="padding:4px 10px;font-size:11px" data-action="togglePlanSearch" data-key="' + attrEscape(item.id) + '">' + (isSearching?'Close':assigned?'Change':'\uD83D\uDD0D Pick') + '</button>';
       h += '</div></div>';
 
       // Song search
       if (isSearching) {
         h += '<div class="plan-search-box">';
-        h += '<input class="plan-search-input" id="planSearchInput" value="' + E(planSearchQuery) + '" placeholder="Search songs...">';
+        h += '<input class="plan-search-input" id="planSearchInput" value="' + attrEscape(planSearchQuery) + '" placeholder="Search songs...">';
 
         // Quick picks from logged songs
         if (loggedSongs.length > 0 && !planSearchQuery) {
           h += '<div style="margin-top:6px"><div style="font-size:11px;color:var(--text2);margin-bottom:4px">Logged for this date:</div>';
           h += '<div class="plan-quick-picks">';
           loggedSongs.forEach(function(s) {
-            h += '<button class="plan-quick-pick" data-action="assignPlanSong" data-key="' + item.id + '" data-arg="' + E(songKey(s)) + '">' + E(s.title) + '</button>';
+            h += '<button class="plan-quick-pick" data-action="assignPlanSong" data-key="' + attrEscape(item.id) + '" data-arg="' + attrEscape(songKey(s)) + '">' + E(s.title) + '</button>';
           });
           h += '</div></div>';
         }
@@ -4449,7 +4678,7 @@ function renderPlanItems(loggedSongs) {
           if (results.length) {
             h += '<div class="plan-results">';
             results.forEach(function(s) {
-              h += '<div class="plan-result-item" data-action="assignPlanSong" data-key="' + item.id + '" data-arg="' + E(songKey(s)) + '">';
+              h += '<div class="plan-result-item" data-action="assignPlanSong" data-key="' + attrEscape(item.id) + '" data-arg="' + attrEscape(songKey(s)) + '">';
               h += '<span style="color:var(--accent);font-weight:600;min-width:30px">' + (s.hymnNumber||'') + '</span>';
               h += '<div style="flex:1;min-width:0"><div style="font-weight:500">' + E(s.title) + '</div>';
               var sub2 = '';
@@ -4475,15 +4704,16 @@ function renderPlanItems(loggedSongs) {
 
 function renderTemplateEditor() {
   var h = '<div style="margin-bottom:12px">';
+  var list = editorItems();
 
-  serviceTemplate.forEach(function(item, idx) {
+  list.forEach(function(item, idx) {
     h += '<div class="tpl-item">';
     h += '<span class="tpl-icon">' + (item.type==="song"?'\u266A':'\uD83D\uDCDD') + '</span>';
-    h += '<input value="' + E(item.label) + '" data-action="renameTemplateItem" data-key="' + idx + '" id="tpl-input-' + idx + '">';
+    h += '<input value="' + attrEscape(item.label) + '" data-action="renameTemplateItem" data-key="' + idx + '" id="tpl-input-' + idx + '">';
     h += '<div class="tpl-btns">';
     h += '<button class="btn btn-ghost" style="padding:3px 6px;font-size:11px" data-action="toggleTemplateType" data-key="' + idx + '">' + (item.type==="song"?'Song':'Text') + '</button>';
     if (idx > 0) h += '<button class="btn btn-ghost" style="padding:3px 6px;font-size:11px" data-action="moveTemplateItem" data-key="' + idx + '" data-arg="up">\u25B2</button>';
-    if (idx < serviceTemplate.length - 1) h += '<button class="btn btn-ghost" style="padding:3px 6px;font-size:11px" data-action="moveTemplateItem" data-key="' + idx + '" data-arg="down">\u25BC</button>';
+    if (idx < list.length - 1) h += '<button class="btn btn-ghost" style="padding:3px 6px;font-size:11px" data-action="moveTemplateItem" data-key="' + idx + '" data-arg="down">\u25BC</button>';
     h += '<button class="btn" style="padding:3px 6px;font-size:11px;color:var(--red)" data-action="removeTemplateItem" data-key="' + idx + '">\u2715</button>';
     h += '</div></div>';
   });
@@ -4493,9 +4723,11 @@ function renderTemplateEditor() {
   h += '<button class="btn btn-navy" style="padding:7px 14px;font-size:12px" data-action="addTemplateItem" data-arg="text">\u2795 Text Element</button>';
   h += '</div>';
 
-  h += '<div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border2)">';
-  h += '<button class="btn" style="padding:6px 14px;font-size:12px;color:var(--red);background:var(--red-bg)" data-action="resetTemplate">Reset to Default</button>';
-  h += '</div>';
+  if (editingDefaultTemplate) {
+    h += '<div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border2)">';
+    h += '<button class="btn" style="padding:6px 14px;font-size:12px;color:var(--red);background:var(--red-bg)" data-action="resetTemplate">Reset to original order</button>';
+    h += '</div>';
+  }
 
   h += '</div>';
   return h;
@@ -4517,7 +4749,7 @@ function renderPlanPreview() {
   h += '<h1 style="font-size:22px;margin:0 0 4px;color:var(--text)">Order of Worship</h1>';
   h += '<div style="font-size:15px;color:var(--text2);margin-bottom:24px;border-bottom:2px solid var(--accent);padding-bottom:12px">' + formatDate(planDate) + '</div>';
 
-  serviceTemplate.forEach(function(item) {
+  effectivePlanItems().forEach(function(item) {
     if (item.type === "text") {
       h += '<div style="font-size:14px;font-weight:600;color:var(--accent2);margin:16px 0 8px;text-transform:uppercase;letter-spacing:.3px">' + E(item.label) + '</div>';
     } else {
@@ -4551,7 +4783,7 @@ function buildPlanText() {
   if (appSettings.churchName) lines.push(appSettings.churchName);
   if (appSettings.churchLocation) lines.push(appSettings.churchLocation);
   lines.push("", "Order of Worship", formatDate(planDate), "");
-  serviceTemplate.forEach(function(item) {
+  effectivePlanItems().forEach(function(item) {
     if (item.type === "text") {
       lines.push(item.label.toUpperCase());
     } else {
@@ -5075,6 +5307,7 @@ async function exportData() {
       data: entries,
       teamMembers: team,
       customSongs: customs,
+      // Plans are stored whole, so a per-date order (plan.items) is included.
       servicePlans: plans,
       serviceTemplate: tpl,
       appSettings: settings
@@ -5163,7 +5396,7 @@ async function importData(file) {
       });
     }
 
-    // Write service plans
+    // Whole plan records are stored, including a per-date order on plan.items.
     var plansValid = (payload.servicePlans || []).filter(function(d) { return d.date; });
     if (plansValid.length) {
       var tx4 = db.transaction(PLAN_STORE, "readwrite");
@@ -5204,7 +5437,7 @@ async function importData(file) {
     teamMembers = await pruneOldAvailability(await loadTeamMembers());
     serviceTemplate = await loadServiceTemplate();
     appSettings = await loadSettings();
-    currentPlan = await loadServicePlan(planDate || getNextSunday());
+    currentPlan = await loadPlanForDate(planDate || getNextSunday());
     var parts = [];
     if (valid.length) parts.push(valid.length + " songs");
     if (customValid.length) parts.push(customValid.length + " custom");
@@ -5236,7 +5469,7 @@ async function init() {
   serviceTemplate = await loadServiceTemplate();
   appSettings = await loadSettings();
   planDate = getNextSunday();
-  currentPlan = await loadServicePlan(planDate);
+  currentPlan = await loadPlanForDate(planDate);
   loaded = true;
   render();
 }
