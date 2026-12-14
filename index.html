@@ -212,7 +212,13 @@ body{font-family:'DM Sans',sans-serif;background:var(--bg);color:var(--text);
 .plan-date-nav{display:flex;align-items:center;justify-content:center;gap:12px;margin-bottom:12px}
 .plan-date-nav button{background:none;border:1px solid var(--border);border-radius:8px;padding:6px 14px;font-size:13px;cursor:pointer;color:var(--accent2)}
 .plan-date-nav button:hover{background:var(--hover-bg)}
-.plan-date-label{font-size:16px;font-weight:600;color:var(--accent2);min-width:180px;text-align:center}
+.plan-date-label{position:relative;display:flex;align-items:center;justify-content:center;font-size:16px;font-weight:600;color:var(--accent2);min-width:180px;min-height:34px;text-align:center;cursor:pointer}
+.plan-date-text{pointer-events:none;border-bottom:1px dotted currentColor}
+/* Transparent input sits on the label so a real tap opens the picker.
+   iOS standalone ignores programmatic click() on a hidden date input. */
+.plan-date-input{position:absolute;inset:0;width:100%;height:100%;margin:0;padding:0;border:0;opacity:0;cursor:pointer;font-size:16px;box-sizing:border-box;background:transparent}
+.plan-date-input::-webkit-calendar-picker-indicator{position:absolute;inset:0;width:100%;height:100%;margin:0;padding:0;cursor:pointer}
+.plan-date-back{display:flex;justify-content:center;margin:-4px 0 12px}
 .tpl-item{display:flex;align-items:center;gap:8px;padding:8px 10px;background:var(--bg3);border-radius:8px;margin-bottom:4px}
 .tpl-item .tpl-icon{font-size:14px;min-width:20px;text-align:center}
 .tpl-item input{flex:1;border:1px solid var(--border2);border-radius:6px;padding:5px 8px;font-size:16px;background:var(--input-bg);color:var(--text)}
@@ -2483,15 +2489,42 @@ function filterSong(s, f) {
   return true;
 }
 
+function toDateStr(d) {
+  var y = d.getFullYear();
+  var m = String(d.getMonth() + 1).padStart(2, "0");
+  var dd = String(d.getDate()).padStart(2, "0");
+  return y + "-" + m + "-" + dd;
+}
+
 function getNextSunday() {
   var d = new Date();
   var day = d.getDay();
   var diff = day === 0 ? 0 : 7 - day;
   d.setDate(d.getDate() + diff);
-  var y = d.getFullYear();
-  var m = String(d.getMonth() + 1).padStart(2, "0");
-  var dd = String(d.getDate()).padStart(2, "0");
-  return y + "-" + m + "-" + dd;
+  return toDateStr(d);
+}
+
+function isSundayDate(ds) {
+  var d = new Date(ds + "T12:00:00");
+  return !isNaN(d.getTime()) && d.getDay() === 0;
+}
+
+// Arrows stay on Sundays. From a Sunday, step by the given number of days
+// (the buttons pass ±7). From any other day, forward lands on the next
+// Sunday and back lands on the previous Sunday.
+function planDateAfterNav(fromDate, days) {
+  var d = new Date(fromDate + "T12:00:00");
+  var day = d.getDay();
+  if (day === 0) d.setDate(d.getDate() + days);
+  else if (days > 0) d.setDate(d.getDate() + (7 - day));
+  else if (days < 0) d.setDate(d.getDate() - day);
+  return toDateStr(d);
+}
+
+function isIsoDate(ds) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(ds)) return false;
+  var d = new Date(ds + "T12:00:00");
+  return !isNaN(d.getTime()) && toDateStr(d) === ds;
 }
 
 function formatDate(ds) {
@@ -2528,6 +2561,13 @@ function usesSince(s, days) {
 }
 
 function E(s) { const d=document.createElement("div"); d.textContent=s; return d.innerHTML; }
+function attrEscape(s) {
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/'/g, "&#39;");
+}
 
 // ============================================================
 // APP STATE
@@ -2682,6 +2722,7 @@ document.addEventListener("click", function(e) {
     // Plan actions
     case "planPrevWeek": doPlanNav(-7); break;
     case "planNextWeek": doPlanNav(7); break;
+    case "planBackToSunday": doSetPlanDate(getNextSunday()); break;
     case "togglePlanSearch":
       planSearchSlot = planSearchSlot === key ? null : key;
       planSearchQuery = "";
@@ -2719,6 +2760,10 @@ document.addEventListener("change", function(e) {
     e.target.value = "";
   }
   if (e.target.id === "sortSelect") { sort = e.target.value; render(); }
+  if (e.target.id === "planDateInput") {
+    if (!e.target.value) { render(); return; }
+    doSetPlanDate(e.target.value);
+  }
   if (e.target.id === "reportYearSelect") { reportYear = parseInt(e.target.value); render(); }
   if (e.target.id === "reportIncludeUnused") { reportIncludeUnused = e.target.checked; render(); }
 });
@@ -3471,22 +3516,20 @@ function parseCSVLine(line) {
 // ============================================================
 // PLAN ACTIONS
 // ============================================================
-async function doPlanNav(days) {
-  // Save any pending template edits
+async function doSetPlanDate(dateStr) {
+  if (!isIsoDate(dateStr)) return;
+  // Save any pending template edits, same as moving with the arrows
   if (editingTemplate) await saveServiceTemplate(serviceTemplate);
-  var d = new Date(planDate + "T12:00:00");
-  d.setDate(d.getDate() + days);
-  // Snap to Sunday
-  var day = d.getDay();
-  if (day !== 0) d.setDate(d.getDate() + (7 - day));
-  var y = d.getFullYear();
-  var m = String(d.getMonth() + 1).padStart(2, "0");
-  var dd = String(d.getDate()).padStart(2, "0");
-  planDate = y + "-" + m + "-" + dd;
+  planDate = dateStr;
   planSearchSlot = null;
   planSearchQuery = "";
   currentPlan = await loadServicePlan(planDate);
   render();
+}
+
+async function doPlanNav(days) {
+  if (!planDate) planDate = getNextSunday();
+  await doSetPlanDate(planDateAfterNav(planDate, days));
 }
 
 async function doAssignPlanSong(slotId, sKey) {
@@ -3496,7 +3539,7 @@ async function doAssignPlanSong(slotId, sKey) {
   planSearchSlot = null;
   planSearchQuery = "";
 
-  // Also log for this Sunday if not already
+  // Also log for this date if not already
   var s = findSong(sKey);
   if (s && !s.usageDates.includes(planDate)) {
     s.usageDates.unshift(planDate);
@@ -4301,14 +4344,23 @@ function renderPlanTab() {
     h += renderPlanPreview();
   }
 
-  // Date navigation
+  // Date navigation. The label is covered by a real date input so any day
+  // can be chosen; the arrows still move from Sunday to Sunday.
   h += '<div class="plan-date-nav">';
-  h += '<button data-action="planPrevWeek">\u25C0</button>';
-  h += '<div class="plan-date-label">\uD83D\uDCC5 ' + formatDate(planDate) + '</div>';
-  h += '<button data-action="planNextWeek">\u25B6</button>';
+  h += '<button data-action="planPrevWeek" aria-label="Previous Sunday">\u25C0</button>';
+  h += '<div class="plan-date-label">';
+  h += '<span class="plan-date-text">\uD83D\uDCC5 ' + E(formatDate(planDate)) + '</span>';
+  h += '<input type="date" class="plan-date-input" id="planDateInput" value="' + attrEscape(planDate) + '" aria-label="Change date" title="Change date">';
   h += '</div>';
+  h += '<button data-action="planNextWeek" aria-label="Next Sunday">\u25B6</button>';
+  h += '</div>';
+  if (!isSundayDate(planDate)) {
+    h += '<div class="plan-date-back">';
+    h += '<button class="btn btn-ghost" style="padding:4px 12px;font-size:12px;border-radius:8px" data-action="planBackToSunday">Back to Sunday</button>';
+    h += '</div>';
+  }
 
-  // Quick-picks: songs logged for this Sunday
+  // Quick-picks: songs logged for this date
   var loggedSongs = songs.filter(function(s) { return s.usageDates.includes(planDate); });
 
   // Template editing toggle
@@ -4375,7 +4427,7 @@ function renderPlanItems(loggedSongs) {
 
         // Quick picks from logged songs
         if (loggedSongs.length > 0 && !planSearchQuery) {
-          h += '<div style="margin-top:6px"><div style="font-size:11px;color:var(--text2);margin-bottom:4px">Logged for this Sunday:</div>';
+          h += '<div style="margin-top:6px"><div style="font-size:11px;color:var(--text2);margin-bottom:4px">Logged for this date:</div>';
           h += '<div class="plan-quick-picks">';
           loggedSongs.forEach(function(s) {
             h += '<button class="plan-quick-pick" data-action="assignPlanSong" data-key="' + item.id + '" data-arg="' + E(songKey(s)) + '">' + E(s.title) + '</button>';
