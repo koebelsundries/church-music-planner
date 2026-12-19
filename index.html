@@ -102,6 +102,16 @@ body{font-family:'DM Sans',sans-serif;background:var(--bg);color:var(--text);
 .badge-tag{background:var(--tag-bg);color:var(--tag-c)}
 .badge-note{background:var(--note-bg);color:var(--note-c)}
 .badge-use{background:var(--use-bg);color:var(--use-c)}
+.song-link-chips{display:flex;flex-wrap:wrap;gap:4px;margin-top:6px}
+.song-link-chip{display:inline-flex;align-items:center;gap:3px;max-width:100%;padding:2px 8px;
+  border-radius:10px;background:var(--inst-bg);color:var(--accent2);font-size:10px;font-weight:600;
+  text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.song-link-row{display:flex;align-items:center;gap:8px;margin-bottom:4px;padding:6px 10px;
+  background:var(--bg3);border-radius:6px}
+.song-link-row a,.song-link-row .song-link-text{flex:1;min-width:0;color:var(--accent2);font-size:13px;
+  text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.song-link-row .song-link-text{color:var(--text3)}
+.song-link-remove{cursor:pointer;color:var(--text3);font-size:12px;flex-shrink:0}
 .detail{margin-top:12px;padding-top:12px;border-top:1px solid var(--border2)}
 .detail-row{display:flex;margin-bottom:6px;font-size:13px}
 .detail-label{color:var(--text3);min-width:70px;font-weight:500}
@@ -165,7 +175,8 @@ body{font-family:'DM Sans',sans-serif;background:var(--bg);color:var(--text);
 .preview-box{background:var(--preview-bg);border-radius:12px;max-width:500px;width:100%;
   max-height:85vh;overflow:auto;box-shadow:0 8px 32px var(--shadow)}
 .preview-header{padding:16px 20px;border-bottom:1px solid var(--border2);
-  display:flex;justify-content:space-between;align-items:center}
+  display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px}
+.preview-header-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:flex-end}
 .empty{text-align:center;padding:48px 24px;color:var(--text2)}
 .sync{font-size:10px;padding:2px 8px;border-radius:10px;font-weight:600;margin-left:8px}
 .sync-saving{background:var(--orange-bg);color:var(--orange)}
@@ -199,6 +210,7 @@ body{font-family:'DM Sans',sans-serif;background:var(--bg);color:var(--text);
 .plan-label{font-size:12px;color:var(--text2);font-weight:500;text-transform:uppercase;letter-spacing:.3px}
 .plan-song-name{font-size:15px;font-weight:600;color:var(--text);margin-top:2px}
 .plan-song-sub{font-size:12px;color:var(--text2)}
+.plan-item .song-link-chips{margin-top:6px}
 .plan-search-box{margin-top:8px;position:relative}
 .plan-search-input{width:100%;box-sizing:border-box;padding:8px 10px;border:1.5px solid var(--border);border-radius:8px;font-size:16px;outline:none;background:var(--input-bg);color:var(--text)}
 .plan-search-input:focus{border-color:var(--accent)}
@@ -2223,7 +2235,7 @@ function mergeSongs(base, userData) {
                notes: saved.notes || [], usageDates: saved.usageDates || [],
                editedKeys: saved.editedKeys || "", songOrder: saved.songOrder || "", ccli: saved.ccli || "", links: saved.links || [] };
     }
-    return { ...s };
+    return { ...s, links: s.links || [] };
   });
 }
 
@@ -2588,6 +2600,79 @@ function attrEscape(s) {
     .replace(/'/g, "&#39;");
 }
 
+// Song links stay stored as { url, label }. Rendering always goes through
+// these helpers so a missing scheme can be filled in and unsafe schemes
+// such as javascript: are never turned into clickable hrefs.
+function normalizeSongUrl(raw) {
+  var url = String(raw == null ? "" : raw).trim();
+  if (!url) return "";
+  if (/^(javascript|data|vbscript|file|blob):/i.test(url)) return "";
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(url)) {
+    url = "https://" + url.replace(/^\/\//, "");
+  }
+  try {
+    var parsed = new URL(url);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+    if (!parsed.hostname) return "";
+    return parsed.href;
+  } catch (e) {
+    return "";
+  }
+}
+function songLinkHost(url) {
+  try { return new URL(url).hostname.replace(/^www\./i, ""); }
+  catch (e) { return String(url || "").replace(/^https?:\/\//i, "").split("/")[0]; }
+}
+function autoSongLinkLabel(url) {
+  var llc = String(url || "").toLowerCase();
+  if (llc.indexOf("youtube") !== -1 || llc.indexOf("youtu.be") !== -1) return "YouTube";
+  if (llc.indexOf("spotify") !== -1) return "Spotify";
+  return songLinkHost(url) || String(url || "");
+}
+function songLinkIcon(url) {
+  var llc = String(url || "").toLowerCase();
+  if (llc.indexOf("youtube") !== -1 || llc.indexOf("youtu.be") !== -1) return "\u25B6\uFE0F";
+  if (llc.indexOf("spotify") !== -1) return "\uD83C\uDFB5";
+  return "\uD83D\uDD17";
+}
+function songLinkDisplayLabel(lnk, href) {
+  var label = String(lnk && lnk.label || "").trim();
+  return label || autoSongLinkLabel(href || (lnk && lnk.url) || "");
+}
+function visibleSongLinks(s) {
+  var out = [];
+  var list = (s && s.links) || [];
+  for (var i = 0; i < list.length; i++) {
+    var lnk = list[i] || {};
+    var href = normalizeSongUrl(lnk.url);
+    if (!href) continue;
+    out.push({ url: href, label: songLinkDisplayLabel(lnk, href), idx: i });
+  }
+  return out;
+}
+function renderSongLinkChips(s) {
+  var links = visibleSongLinks(s);
+  if (!links.length) return "";
+  var h = '<div class="song-link-chips">';
+  links.forEach(function(lnk) {
+    h += '<a class="song-link-chip" href="' + attrEscape(lnk.url) + '" target="_blank" rel="noopener noreferrer">' +
+      songLinkIcon(lnk.url) + " " + E(lnk.label) + "</a>";
+  });
+  h += "</div>";
+  return h;
+}
+function planLinkCopyLine(lnk) {
+  var href = normalizeSongUrl(lnk && lnk.url);
+  if (!href) return "";
+  var label = String(lnk && lnk.label || "").trim();
+  var host = songLinkHost(href);
+  var raw = String(lnk && lnk.url || "").trim();
+  if (!label || label === href || label === raw || label === host || label === "www." + host) {
+    return href;
+  }
+  return label + ": " + href;
+}
+
 // ============================================================
 // APP STATE
 // ============================================================
@@ -2625,6 +2710,7 @@ let dateOrderEpoch = 0;
 let orderWriteChain = Promise.resolve();
 let planPreviewOpen = false;
 let planCopied = false;
+let planShowLinks = true;
 let reportYear = new Date().getFullYear();
 let reportIncludeUnused = true;
 let expandedHistory = {};
@@ -2634,6 +2720,10 @@ let appSettings = { id: "app", churchName: "", churchLocation: "", activeHymnal:
 // EVENT DELEGATION (no more inline onclick!)
 // ============================================================
 document.addEventListener("click", function(e) {
+  // Song URL chips and preview links must open in a new tab without toggling
+  // the catalog card or closing the Service Order overlay.
+  if (e.target.closest("a[href]")) return;
+
   // If clicking inside a detail area on a non-action element (input, date picker, etc),
   // don't let it bubble up to toggleExpand or toggleMember
   if (e.target.closest(".detail") && !e.target.closest("[data-action]")) return;
@@ -2743,6 +2833,8 @@ document.addEventListener("click", function(e) {
     case "resetKeys": doResetKeys(key); break;
     case "saveSongOrder": doSaveSongOrder(key); break;
     case "saveCcli": doSaveCcli(key); break;
+    case "addLink": doAddLink(key); break;
+    case "removeLink": doRemoveLink(key, parseInt(idx, 10)); break;
     // Plan actions
     case "planPrevWeek": doPlanNav(-7); break;
     case "planNextWeek": doPlanNav(7); break;
@@ -2773,6 +2865,7 @@ document.addEventListener("click", function(e) {
     case "toggleTheme": toggleTheme(); break;
     case "openPlanPreview": planPreviewOpen = true; render(); break;
     case "closePlanPreview": planPreviewOpen = false; render(); break;
+    case "togglePlanLinks": planShowLinks = !planShowLinks; render(); break;
     case "copyPlanText": doCopyPlanText(); break;
     case "exportPlanPdf": doExportPlanPdf(); break;
     case "saveChurchSettings": doSaveChurchSettings(); break;
@@ -2810,6 +2903,7 @@ document.addEventListener("keydown", function(e) {
   if (action === "addTag") doAddTag(key);
   if (action === "addNote") doAddNote(key);
   if (action === "addKey") doAddKey(key);
+  if (action === "addLink") doAddLink(key);
   if (action === "addInstrument") doAddInstrument(key);
   if (action === "addTeamMember") doAddTeamMember();
 });
@@ -2904,6 +2998,30 @@ function doSaveCcli(key) {
   var s = findSong(key);
   if (!s || !inp) return;
   s.ccli = inp.value.trim();
+  update(s);
+}
+
+function doAddLink(key) {
+  var urlInp = document.getElementById("linkUrlInput-" + key);
+  var labelInp = document.getElementById("linkLabelInput-" + key);
+  var s = findSong(key);
+  if (!s || !urlInp || !urlInp.value.trim()) return;
+  var href = normalizeSongUrl(urlInp.value);
+  if (!href) {
+    alert("Enter a valid http or https URL.");
+    return;
+  }
+  if (!s.links) s.links = [];
+  var label = labelInp ? labelInp.value.trim() : "";
+  if (!label) label = autoSongLinkLabel(href);
+  s.links.push({ url: href, label: label });
+  update(s);
+}
+
+function doRemoveLink(key, idx) {
+  var s = findSong(key);
+  if (!s || !s.links || isNaN(idx) || idx < 0 || idx >= s.links.length) return;
+  s.links.splice(idx, 1);
   update(s);
 }
 
@@ -3273,6 +3391,7 @@ function renderCard(s) {
     else badges.push('<span class="badge badge-use">Last used ' + daysAgo(lastD) + '</span>');
   }
   if (badges.length) h += '<div class="card-badges">' + badges.join('') + '</div>';
+  h += renderSongLinkChips(s);
   h += '</div></div>';
   if (isExpanded) h += renderDetail(s);
   h += '</div>';
@@ -3329,6 +3448,30 @@ function renderDetail(s) {
   h += '<div style="display:flex;gap:6px">';
   h += '<input class="input" style="flex:1" id="ccliInput-' + key + '" placeholder="e.g. 1234567" value="' + E(s.ccli || '') + '">';
   h += '<button class="btn btn-copper" data-action="saveCcli" data-key="' + E(key) + '">Save</button>';
+  h += '</div></div>';
+
+  // Links (YouTube, Spotify, etc.)
+  h += '<div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border2)">';
+  h += '<div class="section-label">Links</div>';
+  if (s.links && s.links.length) {
+    s.links.forEach(function(lnk, i) {
+      var href = normalizeSongUrl(lnk && lnk.url);
+      var label = songLinkDisplayLabel(lnk, href || (lnk && lnk.url) || "");
+      h += '<div class="song-link-row">';
+      h += '<span>' + songLinkIcon(href || (lnk && lnk.url) || "") + '</span>';
+      if (href) {
+        h += '<a href="' + attrEscape(href) + '" target="_blank" rel="noopener noreferrer">' + E(label) + '</a>';
+      } else {
+        h += '<span class="song-link-text">' + E(label || (lnk && lnk.url) || "Invalid link") + '</span>';
+      }
+      h += '<span class="song-link-remove" data-action="removeLink" data-key="' + attrEscape(key) + '" data-idx="' + i + '">\u2715</span>';
+      h += '</div>';
+    });
+  }
+  h += '<div style="display:flex;gap:6px;margin-top:6px">';
+  h += '<input class="input" style="flex:2;min-width:0" id="linkUrlInput-' + key + '" placeholder="Paste URL..." data-enter-action="addLink" data-key="' + attrEscape(key) + '">';
+  h += '<input class="input" style="flex:1;min-width:0" id="linkLabelInput-' + key + '" placeholder="Label (optional)" data-enter-action="addLink" data-key="' + attrEscape(key) + '">';
+  h += '<button class="btn btn-copper" data-action="addLink" data-key="' + attrEscape(key) + '">Add</button>';
   h += '</div></div>';
 
   if (s.scripture) {
@@ -4143,6 +4286,7 @@ function doExportPlanPdf() {
   html += '.song-title{font-size:13px;font-weight:bold;color:#1A1A2E}';
   html += '.song-sub{font-size:9px;color:#4A4A6A;margin-top:1px}';
   html += '.song-order{font-size:9px;color:#3B5998;font-style:italic;margin-top:1px}';
+  html += '.song-link{font-size:8px;color:#3B5998;text-decoration:underline;margin-right:8px}';
   html += '.not-assigned{font-size:10px;color:#7A7A96;font-style:italic;margin-bottom:8px}';
   html += '@media print{body{padding:12px 20px}@page{margin:0.5in}}';
   html += '</style></head><body>';
@@ -4171,13 +4315,22 @@ function doExportPlanPdf() {
         var subLine = subParts.join('  \u00B7  ');
         if (subParts.length) html += '<div class="song-sub">' + E(subLine) + '</div>';
         if (assigned.songOrder) html += '<div class="song-order">' + E(assigned.songOrder) + '</div>';
+        var songLinks = planShowLinks ? visibleSongLinks(assigned) : [];
+        if (songLinks.length) {
+          html += '<div style="margin-top:3px">';
+          songLinks.forEach(function(lnk) {
+            html += '<a class="song-link" href="' + attrEscape(lnk.url) + '" target="_blank" rel="noopener noreferrer">' + E(lnk.label) + '</a>';
+          });
+          html += '</div>';
+        }
         html += '</div></div>';
         orderModel.items.push({
           type: "song",
           number: assigned.hymnNumber ? "#" + assigned.hymnNumber : "",
           title: assigned.title || "",
           sub: subLine,
-          order: assigned.songOrder || ""
+          order: assigned.songOrder || "",
+          links: songLinks.map(function(lnk) { return { url: lnk.url, label: lnk.label }; })
         });
       } else {
         html += '<div class="not-assigned">' + E(item.label) + ' \u2014 (not assigned)</div>';
@@ -4320,10 +4473,61 @@ function buildOrderOfWorshipPdf(JsPDF, model) {
   if (numCol) numCol += 12;
   var textW = Math.max(80, contentW - numCol);
 
+  function songPdfLinks(it) {
+    var out = [];
+    (it.links || []).forEach(function(lnk) {
+      var href = normalizeSongUrl(lnk && lnk.url);
+      if (!href) return;
+      var label = pdfSafe(songLinkDisplayLabel(lnk, href));
+      if (!label) label = pdfSafe(href);
+      if (!label) return;
+      out.push({ url: href, label: label });
+    });
+    return out;
+  }
+  function songLinksLayout(it) {
+    var links = songPdfLinks(it);
+    if (!links.length) return { rows: [], h: 0, lineH: 0, sep: "", sepW: 0 };
+    setType("normal", 8, NAVY);
+    var lineH = doc.getLineHeight();
+    var sep = "  \u00B7  ";
+    var sepW = doc.getTextWidth(sep);
+    var rows = [];
+    var row = [];
+    var rowW = 0;
+    links.forEach(function(lnk) {
+      var label = lnk.label;
+      var w = doc.getTextWidth(label);
+      if (w > textW) {
+        var wrapped = doc.splitTextToSize(label, textW);
+        wrapped.forEach(function(part, pi) {
+          if (row.length) { rows.push(row); row = []; rowW = 0; }
+          var pw = doc.getTextWidth(part);
+          row.push({ label: part, url: lnk.url, w: pw });
+          rows.push(row);
+          row = [];
+          rowW = 0;
+        });
+        return;
+      }
+      var need = (row.length ? sepW : 0) + w;
+      if (row.length && rowW + need > textW) {
+        rows.push(row);
+        row = [];
+        rowW = 0;
+        need = w;
+      }
+      row.push({ label: label, url: lnk.url, w: w });
+      rowW += need;
+    });
+    if (row.length) rows.push(row);
+    return { rows: rows, h: rows.length * lineH, lineH: lineH, sep: sep, sepW: sepW };
+  }
   function songMetrics(it) {
     var title = wrap(it.title || "", 13, "bold", textW, 0);
     var sub = wrap(it.sub || "", 9, "normal", textW, 0);
     var order = wrap(it.order || "", 9, "italic", textW, 0);
+    var links = songLinksLayout(it);
     setType("bold", 16);
     var numH = it.number ? doc.getLineHeight() : 0;
     var titleShift = it.number ? 2.5 : 0;
@@ -4331,9 +4535,10 @@ function buildOrderOfWorshipPdf(JsPDF, model) {
     var h = headH;
     if (sub.lines.length) h += 1 + sub.h;
     if (order.lines.length) h += 1 + order.h;
+    if (links.h) h += 2 + links.h;
     h += 7;
     h += 11;
-    return { title: title, sub: sub, order: order, titleShift: titleShift, headH: headH, h: h };
+    return { title: title, sub: sub, order: order, links: links, titleShift: titleShift, headH: headH, h: h };
   }
   function sectionMetrics(it) {
     var label = wrap(String(it.label || "").toUpperCase(), 10, "bold", contentW, 0.45);
@@ -4356,6 +4561,28 @@ function buildOrderOfWorshipPdf(JsPDF, model) {
     y = top + m.headH;
     if (m.sub.lines.length) { y += 1; paint(m.sub, marginX + numCol, MUTED, 0, null); }
     if (m.order.lines.length) { y += 1; paint(m.order, marginX + numCol, NAVY, 0, null); }
+    if (m.links && m.links.rows.length) {
+      y += 2;
+      m.links.rows.forEach(function(row) {
+        ensure(m.links.lineH);
+        var x = marginX + numCol;
+        row.forEach(function(item, i) {
+          if (i) {
+            setType("normal", 8, MUTED);
+            doc.text(m.links.sep, x, y, { baseline: "top" });
+            x += m.links.sepW;
+          }
+          setType("normal", 8, NAVY);
+          doc.text(item.label, x, y, { baseline: "top" });
+          doc.setDrawColor(NAVY[0], NAVY[1], NAVY[2]);
+          doc.setLineWidth(0.4);
+          doc.line(x, y + m.links.lineH - 1.4, x + item.w, y + m.links.lineH - 1.4);
+          doc.link(x, y, item.w, m.links.lineH, { url: item.url });
+          x += item.w;
+        });
+        y += m.links.lineH;
+      });
+    }
     y += 7;
     doc.setDrawColor(HAIR[0], HAIR[1], HAIR[2]);
     doc.setLineWidth(0.6);
@@ -4638,6 +4865,7 @@ function renderPlanItems(loggedSongs) {
         if (assigned.ccli) sub += (sub?' \u00B7 ':'') + 'CCLI ' + assigned.ccli;
         if (sub) h += '<div class="plan-song-sub">' + E(sub) + '</div>';
         if (assigned.songOrder) h += '<div style="font-size:11px;color:var(--accent2);margin-top:2px;font-style:italic">' + E(assigned.songOrder) + '</div>';
+        h += renderSongLinkChips(assigned);
       } else {
         h += '<div style="font-size:13px;color:var(--text3);margin-top:2px;font-style:italic">No song selected</div>';
       }
@@ -4739,7 +4967,8 @@ function renderPlanPreview() {
   h += '<div class="preview-box" style="pointer-events:auto">';
   h += '<div class="preview-header">';
   h += '<span style="font-size:14px;font-weight:600;color:var(--text)">Service Order</span>';
-  h += '<div style="display:flex;gap:8px;align-items:center">';
+  h += '<div class="preview-header-actions">';
+  h += '<button class="btn ' + (planShowLinks?'btn-copper':'btn-ghost') + '" style="padding:6px 10px;font-size:11px" data-action="togglePlanLinks">\uD83D\uDD17 Links ' + (planShowLinks?'ON':'OFF') + '</button>';
   h += '<button class="btn ' + (planCopied?'btn-green':'btn-copper') + '" style="padding:6px 14px" data-action="copyPlanText">' + (planCopied?'Copied!':'Copy Text') + '</button>';
   h += '<button class="btn btn-copper" style="padding:6px 14px" data-action="exportPlanPdf">\uD83D\uDCC4 PDF</button>';
   h += '<button class="btn btn-ghost" style="padding:6px 12px" data-action="closePlanPreview">Close</button>';
@@ -4766,6 +4995,16 @@ function renderPlanPreview() {
         if (assigned.ccli) sub += (sub?' \u00B7 ':'') + 'CCLI #' + assigned.ccli;
         if (sub) h += '<div style="font-size:12px;color:var(--text2);margin-top:2px">' + E(sub) + '</div>';
         if (assigned.songOrder) h += '<div style="font-size:12px;color:var(--accent2);margin-top:3px;font-style:italic">' + E(assigned.songOrder) + '</div>';
+        if (planShowLinks) {
+          var previewLinks = visibleSongLinks(assigned);
+          if (previewLinks.length) {
+            h += '<div style="margin-top:4px">';
+            previewLinks.forEach(function(lnk) {
+              h += '<a href="' + attrEscape(lnk.url) + '" target="_blank" rel="noopener noreferrer" style="display:inline-block;font-size:11px;color:var(--accent2);margin-right:10px;text-decoration:none">' + songLinkIcon(lnk.url) + ' ' + E(lnk.label) + '</a>';
+            });
+            h += '</div>';
+          }
+        }
         h += '</div></div></div>';
       } else {
         h += '<div style="margin-bottom:12px;font-size:13px;color:var(--text3);font-style:italic">' + E(item.label) + ' \u2014 (not assigned)</div>';
@@ -4797,6 +5036,12 @@ function buildPlanText() {
         if (assigned.ccli) line += " (CCLI #" + assigned.ccli + ")";
         lines.push("  " + line);
         if (assigned.songOrder) lines.push("    " + assigned.songOrder);
+        if (planShowLinks) {
+          (assigned.links || []).forEach(function(lnk) {
+            var copyLine = planLinkCopyLine(lnk);
+            if (copyLine) lines.push("    " + copyLine);
+          });
+        }
       } else {
         lines.push("  " + item.label + " - (not assigned)");
       }
