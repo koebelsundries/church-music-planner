@@ -2,7 +2,7 @@
 // automatically. Bump CACHE_NAME when you replace another precached file
 // (the PDF library, an icon, or the manifest). Every URL below has to exist
 // in the repo — cache.addAll aborts the install if any request 404s.
-const CACHE_NAME = 'sing-hymnal-v14';
+const CACHE_NAME = 'sing-hymnal-v15';
 const ASSETS = [
   './',
   './index.html',
